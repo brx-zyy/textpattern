@@ -94,8 +94,12 @@ jobs:
         run: |
           python3 -m pip install --quiet --break-system-packages requests
           cat > /tmp/install_txp.py <<'PY'
-          import requests, re, sys
+          import html, requests, re, subprocess, sys
+          from pathlib import Path
           base = "http://127.0.0.1:8080/textpattern/setup/"
+          config_path = Path("/var/www/textpattern/textpattern/config.php")
+          if config_path.exists():
+              sys.exit("Unexpected pre-existing config.php; setup must start clean")
           s = requests.Session()
           def step(data):
               r = s.post(base, data=data, timeout=30)
@@ -104,16 +108,30 @@ jobs:
           r = s.get(base, timeout=30)
           r.raise_for_status()
           step({"step":"step_getDbInfo"})
-          step({"step":"step_printConfig","duser":"txp","dpass":"txp-test-password","dhost":"127.0.0.1","ddb":"textpattern","dprefix":"txp_","dmake":"1"})
-          step({"step":"step_getTxpLogin"})
+          config_page = step({"step":"step_printConfig","duser":"txp","dpass":"txp-test-password",
+                              "dhost":"127.0.0.1","ddb":"textpattern","dprefix":"txp_","dmake":"1"})
+          Path("evidence/installer-config-step.html").write_text(config_page)
+          match = re.search(r'<textarea[^>]*name=["\\']config["\\'][^>]*>(.*?)</textarea>', config_page, re.I | re.S)
+          if not match:
+              sys.exit("Setup did not render its config.php textarea")
+          generated = html.unescape(match.group(1))
+          if "$txpcfg['db'] = 'textpattern';" not in generated:
+              sys.exit("Generated config has the wrong database")
+          config_path.write_text(generated)
+          subprocess.run(["sudo","chown","www-data:www-data",str(config_path)], check=True)
+          subprocess.run(["sudo","chmod","640",str(config_path)], check=True)
+          login_page = step({"step":"step_getTxpLogin"})
+          Path("evidence/installer-login-step.html").write_text(login_page)
+          if "setup_user_login" not in login_page:
+              sys.exit("Setup did not reach the admin-account form")
           body = step({"step":"step_createTxp","RealName":"CI Security Test","email":"ci@example.invalid",
                        "name":"ciadmin","pass":"CI-only-Strong-Password-123!",
                        "siteurl":"127.0.0.1:8080","theme":"hive","public_theme":"five-point-zero"})
-          open("evidence/installer-final.html","w").write(body)
+          Path("evidence/installer-final.html").write_text(body)
           print("installer_final_http=200")
           if not re.search(r"that went well|installation complete|remove.*setup", body, re.I):
               print(body[-5000:])
-              sys.exit("Installer completion page did not match expected success markers")
+              sys.exit("Installer did not report completion")
           PY
           python3 /tmp/install_txp.py 2>&1 | tee evidence/installer.log
 
