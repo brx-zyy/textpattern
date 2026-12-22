@@ -1,4 +1,4 @@
-name: Textpattern XML-RPC upload security validation
+name: Textpattern XML-RPC upload validation
 
 on:
   workflow_dispatch:
@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  xmlrpc-upload-validation:
+  validate:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
@@ -34,39 +34,27 @@ jobs:
           --health-cmd="healthcheck.sh --connect --innodb_initialized"
           --health-interval=5s
           --health-timeout=5s
-          --health-retries=20
+          --health-retries=30
 
     steps:
-      - name: Check out exact revision
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Record revision and version
-        run: |
-          mkdir -p evidence
-          {
-            echo "commit=$GITHUB_SHA"
-            git describe --tags --always --dirty || true
-            head -n 3 README.txt
-            php -v || true
-          } | tee evidence/build-info.txt
-
-      - name: Install Apache, PHP and required extensions
+      - name: Install runtime
         run: |
           sudo apt-get update
-          sudo apt-get install -y apache2 libapache2-mod-php php-cli php-mysql php-gd php-xml php-mbstring php-curl php-zip php-intl php-json curl python3
+          sudo apt-get install -y apache2 libapache2-mod-php php-cli php-mysql php-gd php-xml php-mbstring php-curl php-zip php-intl php-bcmath curl python3
           sudo a2enmod rewrite
           sudo mkdir -p /var/www/textpattern
           sudo cp -a "$GITHUB_WORKSPACE/." /var/www/textpattern/
           sudo chown -R www-data:www-data /var/www/textpattern
           sudo chmod -R u+rwX,g+rwX /var/www/textpattern/textpattern
-          sudo chmod -R u+rwX,g+rwX /var/www/textpattern/images /var/www/textpattern/files /var/www/textpattern/rpc 2>/dev/null || true
 
-      - name: Configure local-only Apache virtual host
+      - name: Configure local-only Apache
         run: |
-          sudo tee /etc/apache2/ports.conf >/dev/null <<'EOF'
-          Listen 127.0.0.1:8080
-          EOF
-          sudo tee /etc/apache2/sites-available/textpattern.conf >/dev/null <<'EOF'
+          echo 'Listen 127.0.0.1:8080' | sudo tee /etc/apache2/ports.conf
+          sudo tee /etc/apache2/sites-available/textpattern.conf >/dev/null <<'APACHE'
           <VirtualHost 127.0.0.1:8080>
             ServerName 127.0.0.1
             DocumentRoot /var/www/textpattern
@@ -74,24 +62,22 @@ jobs:
               AllowOverride All
               Require all granted
             </Directory>
-            ErrorLog ${APACHE_LOG_DIR}/textpattern-error.log
-            CustomLog ${APACHE_LOG_DIR}/textpattern-access.log combined
+            ErrorLog ${APACHE_LOG_DIR}/txp-error.log
+            CustomLog ${APACHE_LOG_DIR}/txp-access.log combined
           </VirtualHost>
-          EOF
+          APACHE
           sudo a2dissite 000-default
           sudo a2ensite textpattern
           sudo apache2ctl configtest
           sudo systemctl restart apache2
 
-      - name: Wait for database and create Textpattern config
-        env:
-          DB_PASSWORD: txp-test-password
+      - name: Wait for MariaDB and write isolated config
         run: |
           for i in $(seq 1 60); do
-            if mysqladmin ping -h127.0.0.1 -utxp -p"$DB_PASSWORD" --silent; then break; fi
+            mysqladmin ping -h127.0.0.1 -utxp -ptxp-test-password --silent && break
             sleep 2
           done
-          mysqladmin ping -h127.0.0.1 -utxp -p"$DB_PASSWORD"
+          mysqladmin ping -h127.0.0.1 -utxp -ptxp-test-password
           sudo tee /var/www/textpattern/textpattern/config.php >/dev/null <<'PHP'
           <?php
           $txpcfg['db'] = 'textpattern';
@@ -101,38 +87,107 @@ jobs:
           $txpcfg['table_prefix'] = 'txp_';
           $txpcfg['txpath'] = '/var/www/textpattern/textpattern';
           $txpcfg['dbcharset'] = 'utf8mb4';
-          if (!defined('TEXTPATTERN_DEFAULT_LANG')) {
-              define('TEXTPATTERN_DEFAULT_LANG', 'en');
-          }
+          if (!defined('TEXTPATTERN_DEFAULT_LANG')) define('TEXTPATTERN_DEFAULT_LANG', 'en');
           PHP
           sudo chown www-data:www-data /var/www/textpattern/textpattern/config.php
           sudo chmod 640 /var/www/textpattern/textpattern/config.php
 
-      - name: Check installer and record configuration
+      - name: Install through the Textpattern setup wizard
         run: |
-          set -e
-          curl --fail --silent --show-error http://127.0.0.1:8080/textpattern/setup/ -o evidence/setup.html
-          grep -Eqi 'Textpattern|Welcome' evidence/setup.html
-          php -m | sort | tee evidence/php-modules.txt
-          sudo -u www-data test -w /var/www/textpattern/textpattern/tmp
-          {
-            echo "installer_http=200"
-            echo "apache_bind=127.0.0.1:8080"
-            echo "tmp_dir_writable=yes"
-          } | tee evidence/environment.txt
+          mkdir -p evidence
+          python3 -m pip install --quiet --break-system-packages requests
+          cat > /tmp/install_txp.py <<'PY'
+          import requests, re, sys
+          base = "http://127.0.0.1:8080/textpattern/setup/"
+          s = requests.Session()
+          def step(data):
+              r = s.post(base, data=data, timeout=30)
+              r.raise_for_status()
+              return r.text
+          r=s.get(base,timeout=30); r.raise_for_status()
+          step({"step":"step_getDbInfo"})
+          step({"step":"step_printConfig","duser":"txp","dpass":"txp-test-password","dhost":"127.0.0.1","ddb":"textpattern","dprefix":"txp_","dmake":"1"})
+          step({"step":"step_getTxpLogin"})
+          body=step({"step":"step_createTxp","RealName":"CI Security Test","email":"ci@example.invalid",
+                     "name":"ciadmin","pass":"CI-only-Strong-Password-123!",
+                     "siteurl":"http://127.0.0.1:8080","theme":"hive","public_theme":"five-point-zero"})
+          open("evidence/installer-final.html","w").write(body)
+          print("installer_final_http=200")
+          if not re.search(r"installation|login|that_went_well",body,re.I):
+              print(body[-5000:]); sys.exit("Could not verify installer completion")
+          PY
+          python3 /tmp/install_txp.py | tee evidence/installer.log
 
-      - name: Capture setup blocker details
-        if: failure()
+      - name: Enable XML-RPC for the lab and record preference
         run: |
-          sudo tail -n 200 /var/log/apache2/textpattern-error.log > evidence/apache-error-on-failure.log || true
-          sudo tail -n 100 /var/log/apache2/textpattern-access.log > evidence/apache-access-on-failure.log || true
-          sudo find /var/www/textpattern/textpattern -maxdepth 2 -name 'config.php' -ls > evidence/config-state-on-failure.txt || true
+          sudo mariadb -h127.0.0.1 -uroot -proot textpattern <<'SQL'
+          UPDATE txp_prefs SET val='1' WHERE name='enable_xmlrpc_server';
+          SQL
+          sudo mkdir -p /var/www/textpattern/textpattern/tmp
+          sudo chown -R www-data:www-data /var/www/textpattern/textpattern/tmp
+          sudo chmod 770 /var/www/textpattern/textpattern/tmp
 
-      - name: Upload validation evidence
+      - name: Authenticated XML-RPC upload and unauthenticated control
+        run: |
+          cat > /tmp/probe.py <<'PY'
+          import os, json, xmlrpc.client, requests, sys
+          from pathlib import Path
+          url="http://127.0.0.1:8080/rpc/"
+          user="ciadmin"; password="CI-only-Strong-Password-123!"
+          marker="TXP_CI_MARKER_4f2b9"
+          body="<?php echo 'TXP_CI_MARKER_4f2b9'; ?>"
+          payload={"name":"txp-ci-validation.php","type":"application/octet-stream","bits":xmlrpc.client.Binary(body.encode())}
+          proxy=xmlrpc.client.ServerProxy(url,allow_none=True)
+          result={}
+          try: result["methods"]=proxy.system.listMethods()
+          except Exception as e: result["methods_error"]=repr(e)
+          try: result["authenticated_upload"]=str(proxy.metaWeblog.newMediaObject("1",user,password,payload))
+          except Exception as e: result["authenticated_upload_error"]=repr(e)
+          candidates=[
+            Path("/var/www/textpattern/textpattern/tmptxp-ci-validation.php"),
+            Path("/var/www/textpattern/textpattern/tmp/txp-ci-validation.php"),
+          ]
+          result["files"]=[]
+          for p in candidates:
+              if p.exists():
+                  entry={"path":str(p),"size":p.stat().st_size}
+                  # Request through Apache only when the path is inside public webroot.
+                  if p.is_relative_to(Path("/var/www/textpattern")):
+                      rel=p.relative_to("/var/www/textpattern")
+                      r=requests.get("http://127.0.0.1:8080/"+str(rel),timeout=10)
+                      entry.update({"http_status":r.status_code,"response":r.text[:500],"marker_executed":marker in r.text})
+                  result["files"].append(entry)
+          try:
+              unauth=xmlrpc.client.ServerProxy(url,allow_none=True)
+              unauth.metaWeblog.newMediaObject("1","bad-user","bad-password",payload)
+              result["unauthenticated_control"]="unexpected-success"
+          except Exception as e:
+              result["unauthenticated_control"]=repr(e)
+          Path("evidence/xmlrpc-result.json").write_text(json.dumps(result,indent=2))
+          print(json.dumps(result,indent=2))
+          PY
+          python3 /tmp/probe.py | tee evidence/probe-console.txt
+
+      - name: Collect server and filesystem evidence
+        if: always()
+        run: |
+          sudo tail -n 300 /var/log/apache2/txp-error.log > evidence/apache-error.log 2>&1 || true
+          sudo tail -n 300 /var/log/apache2/txp-access.log > evidence/apache-access.log 2>&1 || true
+          sudo find /var/www/textpattern/textpattern -maxdepth 2 -type f -name '*txp-ci-validation*' -ls > evidence/filesystem-state.txt || true
+          git rev-parse HEAD > evidence/commit.txt
+          php -v > evidence/php-version.txt 2>&1 || true
+
+      - name: Remove marker files
+        if: always()
+        run: |
+          sudo rm -f /var/www/textpattern/textpattern/tmptxp-ci-validation.php
+          sudo rm -f /var/www/textpattern/textpattern/tmp/txp-ci-validation.php
+
+      - name: Upload evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: textpattern-xmlrpc-validation-${{ github.run_id }}
+          name: textpattern-xmlrpc-evidence-${{ github.run_id }}
           path: evidence/
           if-no-files-found: warn
           retention-days: 14
