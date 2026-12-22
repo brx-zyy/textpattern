@@ -12,14 +12,15 @@ on:
 permissions:
   contents: read
 
+# Never cancel an in-progress security test just because another commit was pushed.
 concurrency:
   group: txp-xmlrpc-validation-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   validate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     services:
       mariadb:
         image: mariadb:10.11
@@ -41,10 +42,17 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install runtime
+      - name: Prepare evidence directory
+        run: mkdir -p evidence
+
+      - name: Install runtime and database client
         run: |
           sudo apt-get update
-          sudo apt-get install -y apache2 libapache2-mod-php php-cli php-mysql php-gd php-xml php-mbstring php-curl php-zip php-intl php-bcmath curl python3
+          sudo apt-get install -y apache2 libapache2-mod-php php-cli php-mysql php-gd php-xml php-mbstring php-curl php-zip php-intl php-bcmath curl python3 mariadb-client
+          command -v mysql
+          command -v mysqladmin
+          php -v
+          php -m
           sudo a2enmod rewrite
           sudo mkdir -p /var/www/textpattern
           sudo cp -a "$GITHUB_WORKSPACE/." /var/www/textpattern/
@@ -70,6 +78,7 @@ jobs:
           sudo a2ensite textpattern
           sudo apache2ctl configtest
           sudo systemctl restart apache2
+          curl --fail --silent --show-error http://127.0.0.1:8080/ >/dev/null
 
       - name: Wait for MariaDB and write isolated config
         run: |
@@ -94,7 +103,6 @@ jobs:
 
       - name: Install through the Textpattern setup wizard
         run: |
-          mkdir -p evidence
           python3 -m pip install --quiet --break-system-packages requests
           cat > /tmp/install_txp.py <<'PY'
           import requests, re, sys
@@ -104,82 +112,165 @@ jobs:
               r = s.post(base, data=data, timeout=30)
               r.raise_for_status()
               return r.text
-          r=s.get(base,timeout=30); r.raise_for_status()
+          r = s.get(base, timeout=30)
+          r.raise_for_status()
           step({"step":"step_getDbInfo"})
           step({"step":"step_printConfig","duser":"txp","dpass":"txp-test-password","dhost":"127.0.0.1","ddb":"textpattern","dprefix":"txp_","dmake":"1"})
           step({"step":"step_getTxpLogin"})
-          body=step({"step":"step_createTxp","RealName":"CI Security Test","email":"ci@example.invalid",
-                     "name":"ciadmin","pass":"CI-only-Strong-Password-123!",
-                     "siteurl":"http://127.0.0.1:8080","theme":"hive","public_theme":"five-point-zero"})
+          body = step({"step":"step_createTxp","RealName":"CI Security Test","email":"ci@example.invalid",
+                       "name":"ciadmin","pass":"CI-only-Strong-Password-123!",
+                       "siteurl":"127.0.0.1:8080","theme":"hive","public_theme":"five-point-zero"})
           open("evidence/installer-final.html","w").write(body)
           print("installer_final_http=200")
-          if not re.search(r"installation|login|that_went_well",body,re.I):
-              print(body[-5000:]); sys.exit("Could not verify installer completion")
+          if not re.search(r"that went well|installation complete|remove.*setup", body, re.I):
+              print(body[-5000:])
+              sys.exit("Installer completion page did not match expected success markers")
           PY
-          python3 /tmp/install_txp.py | tee evidence/installer.log
+          python3 /tmp/install_txp.py 2>&1 | tee evidence/installer.log
 
-      - name: Enable XML-RPC for the lab and record preference
+      - name: Enable XML-RPC and verify live preferences
         run: |
-          sudo mariadb -h127.0.0.1 -uroot -proot textpattern <<'SQL'
-          UPDATE txp_prefs SET val='1' WHERE name='enable_xmlrpc_server';
-          SQL
-          sudo mkdir -p /var/www/textpattern/textpattern/tmp
-          sudo chown -R www-data:www-data /var/www/textpattern/textpattern/tmp
-          sudo chmod 770 /var/www/textpattern/textpattern/tmp
+          set -euo pipefail
+          mysql -h127.0.0.1 -utxp -ptxp-test-password textpattern -e "SHOW TABLES LIKE 'txp_prefs';" | tee evidence/prefs-table-check.txt
+          mysql -h127.0.0.1 -utxp -ptxp-test-password textpattern -e "UPDATE txp_prefs SET val='1' WHERE name='enable_xmlrpc_server';"
+          enabled="$(mysql -N -h127.0.0.1 -utxp -ptxp-test-password textpattern -e "SELECT val FROM txp_prefs WHERE name='enable_xmlrpc_server' LIMIT 1;")"
+          tempdir="$(mysql -N -h127.0.0.1 -utxp -ptxp-test-password textpattern -e "SELECT val FROM txp_prefs WHERE name='tempdir' LIMIT 1;")"
+          printf 'enable_xmlrpc_server=%s\ntempdir=%s\n' "$enabled" "$tempdir" | tee evidence/runtime-preferences.txt
+          test "$enabled" = "1"
+          test -n "$tempdir"
+          printf 'TXP_TEMPDIR=%s\n' "$tempdir" >> "$GITHUB_ENV"
+          sudo -u www-data test -d "$tempdir"
+          sudo -u www-data test -w "$tempdir"
+          curl --fail --silent --show-error http://127.0.0.1:8080/rpc/ | tee evidence/xmlrpc-rsd.xml
+          grep -q 'Textpattern' evidence/xmlrpc-rsd.xml
+          grep -q 'MetaWeblog' evidence/xmlrpc-rsd.xml
 
-      - name: Authenticated XML-RPC upload and unauthenticated control
+      - name: Authenticated upload, invalid-credential control, and execution check
         run: |
+          set -euo pipefail
           cat > /tmp/probe.py <<'PY'
-          import os, json, xmlrpc.client, requests, sys
+          import json, os, sys, xmlrpc.client
           from pathlib import Path
-          url="http://127.0.0.1:8080/rpc/"
-          user="ciadmin"; password="CI-only-Strong-Password-123!"
-          marker="TXP_CI_MARKER_4f2b9"
-          body="<?php echo 'TXP_CI_MARKER_4f2b9'; ?>"
-          payload={"name":"txp-ci-validation.php","type":"application/octet-stream","bits":xmlrpc.client.Binary(body.encode())}
-          proxy=xmlrpc.client.ServerProxy(url,allow_none=True)
-          result={}
-          try: result["methods"]=proxy.system.listMethods()
-          except Exception as e: result["methods_error"]=repr(e)
-          try: result["authenticated_upload"]=str(proxy.metaWeblog.newMediaObject("1",user,password,payload))
-          except Exception as e: result["authenticated_upload_error"]=repr(e)
-          candidates=[
-            Path("/var/www/textpattern/textpattern/tmptxp-ci-validation.php"),
-            Path("/var/www/textpattern/textpattern/tmp/txp-ci-validation.php"),
-          ]
-          result["files"]=[]
-          for p in candidates:
-              if p.exists():
-                  entry={"path":str(p),"size":p.stat().st_size}
-                  # Request through Apache only when the path is inside public webroot.
-                  if p.is_relative_to(Path("/var/www/textpattern")):
-                      rel=p.relative_to("/var/www/textpattern")
-                      r=requests.get("http://127.0.0.1:8080/"+str(rel),timeout=10)
-                      entry.update({"http_status":r.status_code,"response":r.text[:500],"marker_executed":marker in r.text})
-                  result["files"].append(entry)
+          from urllib.parse import quote
+          import requests
+
+          base = "http://127.0.0.1:8080"
+          rpc_url = base + "/rpc/"
+          username = "ciadmin"
+          password = "CI-only-Strong-Password-123!"
+          marker = "TXP_CI_MARKER_4f2b9"
+          filename = "txp-ci-validation.php"
+          denied_filename = "txp-ci-unauthenticated.php"
+          php_body = "<?php echo '" + marker + "'; ?>"
+          tempdir = os.environ["TXP_TEMPDIR"]
+
+          # Match the application's exact concatenation: $tempdir . $safeFile.
+          expected_path = Path(tempdir + filename)
+          denied_path = Path(tempdir + denied_filename)
+          proxy = xmlrpc.client.ServerProxy(rpc_url, allow_none=True)
+          result = {
+              "rpc_url": rpc_url,
+              "tempdir_pref": tempdir,
+              "filename_after_sanitizeForFile": filename,
+              "expected_path_from_source_concatenation": str(expected_path),
+              "unauthenticated_control": {},
+              "authenticated_upload": {},
+          }
+
+          # Verify the method is exposed before attempting either credential test.
+          methods = proxy.system.listMethods()
+          result["method_advertised"] = "metaWeblog.newMediaObject" in methods
+          if not result["method_advertised"]:
+              raise SystemExit("XML-RPC endpoint did not advertise metaWeblog.newMediaObject")
+
+          # Negative control: invalid credentials must be rejected before file creation.
+          denied_file = {
+              "name": denied_filename,
+              "type": "application/octet-stream",
+              "bits": xmlrpc.client.Binary(php_body.encode()),
+          }
           try:
-              unauth=xmlrpc.client.ServerProxy(url,allow_none=True)
-              unauth.metaWeblog.newMediaObject("1","bad-user","bad-password",payload)
-              result["unauthenticated_control"]="unexpected-success"
-          except Exception as e:
-              result["unauthenticated_control"]=repr(e)
-          Path("evidence/xmlrpc-result.json").write_text(json.dumps(result,indent=2))
-          print(json.dumps(result,indent=2))
+              proxy.metaWeblog.newMediaObject("1", "bad-user", "bad-password", denied_file)
+              result["unauthenticated_control"]["outcome"] = "unexpected_success"
+          except xmlrpc.client.Fault as exc:
+              result["unauthenticated_control"].update({"outcome":"xmlrpc_fault","fault_code":exc.faultCode,"fault_string":exc.faultString})
+          except Exception as exc:
+              result["unauthenticated_control"].update({"outcome":"transport_or_protocol_error","error":repr(exc)})
+          result["unauthenticated_control"]["file_created"] = denied_path.exists()
+
+          # Authenticated request. Invalid image bytes are intentional: image_data()
+          # rejects them but, in the inspected implementation, does not unlink this
+          # temporary file on the invalid-image branch.
+          upload = {
+              "name": filename,
+              "type": "application/octet-stream",
+              "bits": xmlrpc.client.Binary(php_body.encode()),
+          }
+          try:
+              value = proxy.metaWeblog.newMediaObject("1", username, password, upload)
+              result["authenticated_upload"] = {"outcome":"xmlrpc_return","value":str(value)}
+          except xmlrpc.client.Fault as exc:
+              result["authenticated_upload"] = {"outcome":"xmlrpc_fault","fault_code":exc.faultCode,"fault_string":exc.faultString}
+          except Exception as exc:
+              result["authenticated_upload"] = {"outcome":"transport_or_protocol_error","error":repr(exc)}
+
+          result["file_exists"] = expected_path.is_file()
+          if result["file_exists"]:
+              raw = expected_path.read_bytes()
+              result["file_size"] = len(raw)
+              result["file_content_matches"] = raw == php_body.encode()
+              try:
+                  expected_path.resolve().relative_to(Path("/var/www/textpattern").resolve())
+                  public_path = "/" + expected_path.resolve().relative_to(Path("/var/www/textpattern").resolve()).as_posix()
+                  response = requests.get(base + quote(public_path, safe="/"), timeout=10)
+                  result["http_check"] = {
+                      "url": base + quote(public_path, safe="/"),
+                      "status": response.status_code,
+                      "content_type": response.headers.get("Content-Type"),
+                      "body_prefix": response.text[:300],
+                      "marker_executed": marker in response.text,
+                  }
+              except ValueError:
+                  result["http_check"] = {"in_document_root":False,"reason":"The actual configured temp path is outside the Apache document root; no public HTTP execution claim can be made."}
+          else:
+              result["file_content_matches"] = False
+              result["http_check"] = {"marker_executed":False,"reason":"Expected file was not created at the path computed from the live tempdir preference."}
+
+          result["unauthenticated_control"]["expected_fault_100"] = (
+              result["unauthenticated_control"].get("fault_code") == 100
+          )
+          Path("evidence/xmlrpc-result.json").write_text(json.dumps(result, indent=2))
+          print(json.dumps(result, indent=2))
+
+          if result["unauthenticated_control"]["expected_fault_100"] is not True:
+              raise SystemExit("Negative control did not produce the expected bad-login fault (100)")
+          if result["unauthenticated_control"]["file_created"]:
+              raise SystemExit("Unauthenticated control unexpectedly created a file")
+          if not result["file_exists"] or not result["file_content_matches"]:
+              raise SystemExit("Authenticated request did not leave the expected marker file")
+          if not result.get("http_check", {}).get("marker_executed", False):
+              raise SystemExit("Marker file was not confirmed executing through Apache; RCE is not confirmed")
           PY
-          python3 /tmp/probe.py | tee evidence/probe-console.txt
+          python3 /tmp/probe.py 2>&1 | tee evidence/probe-console.txt
 
-      - name: Collect server and filesystem evidence
+      - name: Collect logs, configuration, and filesystem evidence
         if: always()
         run: |
-          sudo tail -n 300 /var/log/apache2/txp-error.log > evidence/apache-error.log 2>&1 || true
-          sudo tail -n 300 /var/log/apache2/txp-access.log > evidence/apache-access.log 2>&1 || true
-          sudo find /var/www/textpattern/textpattern -maxdepth 2 -type f -name '*txp-ci-validation*' -ls > evidence/filesystem-state.txt || true
+          sudo tail -n 400 /var/log/apache2/txp-error.log > evidence/apache-error.log 2>&1 || true
+          sudo tail -n 400 /var/log/apache2/txp-access.log > evidence/apache-access.log 2>&1 || true
+          sudo find /var/www/textpattern -maxdepth 5 -type f \( -name '*txp-ci-validation*' -o -name 'config.php' \) -ls > evidence/filesystem-state.txt 2>&1 || true
           git rev-parse HEAD > evidence/commit.txt
+          git describe --tags --always > evidence/version-ref.txt 2>&1 || true
           php -v > evidence/php-version.txt 2>&1 || true
+          sudo apache2ctl -M > evidence/apache-modules.txt 2>&1 || true
+          mysql -h127.0.0.1 -utxp -ptxp-test-password textpattern -e "SELECT name,val FROM txp_prefs WHERE name IN ('enable_xmlrpc_server','tempdir','img_dir');" > evidence/final-preferences.txt 2>&1 || true
 
-      - name: Remove marker files
+      - name: Remove harmless marker files
         if: always()
         run: |
+          if [ -n "${TXP_TEMPDIR:-}" ]; then
+            sudo rm -f "${TXP_TEMPDIR}txp-ci-validation.php" "${TXP_TEMPDIR}txp-ci-unauthenticated.php"
+          fi
           sudo rm -f /var/www/textpattern/textpattern/tmptxp-ci-validation.php
           sudo rm -f /var/www/textpattern/textpattern/tmp/txp-ci-validation.php
 
