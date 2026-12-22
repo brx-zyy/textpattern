@@ -138,7 +138,9 @@ jobs:
       - name: Enable XML-RPC and verify live preferences
         run: |
           set -euo pipefail
-          mysql -h127.0.0.1 -utxp -ptxp-test-password textpattern -e "SHOW TABLES LIKE 'txp_prefs';" | tee evidence/prefs-table-check.txt
+          mysql -h127.0.0.1 -utxp -ptxp-test-password textpattern -e "SELECT DATABASE(); SHOW TABLES;" | tee evidence/database-tables.txt
+          mysql -N -h127.0.0.1 -utxp -ptxp-test-password textpattern -e "SHOW TABLES LIKE 'txp_prefs';" | tee evidence/prefs-table-check.txt
+          test -s evidence/prefs-table-check.txt || { echo "Installer did not create txp_prefs; inspect installer evidence"; exit 1; }
           mysql -h127.0.0.1 -utxp -ptxp-test-password textpattern -e "UPDATE txp_prefs SET val='1' WHERE name='enable_xmlrpc_server';"
           enabled="$(mysql -N -h127.0.0.1 -utxp -ptxp-test-password textpattern -e "SELECT val FROM txp_prefs WHERE name='enable_xmlrpc_server' LIMIT 1;")"
           tempdir="$(mysql -N -h127.0.0.1 -utxp -ptxp-test-password textpattern -e "SELECT val FROM txp_prefs WHERE name='tempdir' LIMIT 1;")"
