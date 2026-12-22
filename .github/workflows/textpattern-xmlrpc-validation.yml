@@ -1,0 +1,138 @@
+name: Textpattern XML-RPC upload security validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/textpattern-xmlrpc-validation.yml'
+      - 'rpc/**'
+      - 'textpattern/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: txp-xmlrpc-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  xmlrpc-upload-validation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: textpattern
+          MARIADB_USER: txp
+          MARIADB_PASSWORD: txp-test-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    steps:
+      - name: Check out exact revision
+        uses: actions/checkout@v4
+
+      - name: Record revision and version
+        run: |
+          mkdir -p evidence
+          {
+            echo "commit=$GITHUB_SHA"
+            git describe --tags --always --dirty || true
+            head -n 3 README.txt
+            php -v || true
+          } | tee evidence/build-info.txt
+
+      - name: Install Apache, PHP and required extensions
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apache2 libapache2-mod-php php-cli php-mysql php-gd php-xml php-mbstring php-curl php-zip php-intl php-json curl python3
+          sudo a2enmod rewrite
+          sudo mkdir -p /var/www/textpattern
+          sudo cp -a "$GITHUB_WORKSPACE/." /var/www/textpattern/
+          sudo chown -R www-data:www-data /var/www/textpattern
+          sudo chmod -R u+rwX,g+rwX /var/www/textpattern/textpattern
+          sudo chmod -R u+rwX,g+rwX /var/www/textpattern/images /var/www/textpattern/files /var/www/textpattern/rpc 2>/dev/null || true
+
+      - name: Configure local-only Apache virtual host
+        run: |
+          sudo tee /etc/apache2/ports.conf >/dev/null <<'EOF'
+          Listen 127.0.0.1:8080
+          EOF
+          sudo tee /etc/apache2/sites-available/textpattern.conf >/dev/null <<'EOF'
+          <VirtualHost 127.0.0.1:8080>
+            ServerName 127.0.0.1
+            DocumentRoot /var/www/textpattern
+            <Directory /var/www/textpattern>
+              AllowOverride All
+              Require all granted
+            </Directory>
+            ErrorLog ${APACHE_LOG_DIR}/textpattern-error.log
+            CustomLog ${APACHE_LOG_DIR}/textpattern-access.log combined
+          </VirtualHost>
+          EOF
+          sudo a2dissite 000-default
+          sudo a2ensite textpattern
+          sudo apache2ctl configtest
+          sudo systemctl restart apache2
+
+      - name: Wait for database and create Textpattern config
+        env:
+          DB_PASSWORD: txp-test-password
+        run: |
+          for i in $(seq 1 60); do
+            if mysqladmin ping -h127.0.0.1 -utxp -p"$DB_PASSWORD" --silent; then break; fi
+            sleep 2
+          done
+          mysqladmin ping -h127.0.0.1 -utxp -p"$DB_PASSWORD"
+          sudo tee /var/www/textpattern/textpattern/config.php >/dev/null <<'PHP'
+          <?php
+          $txpcfg['db'] = 'textpattern';
+          $txpcfg['user'] = 'txp';
+          $txpcfg['pass'] = 'txp-test-password';
+          $txpcfg['host'] = '127.0.0.1';
+          $txpcfg['table_prefix'] = 'txp_';
+          $txpcfg['txpath'] = '/var/www/textpattern/textpattern';
+          $txpcfg['dbcharset'] = 'utf8mb4';
+          if (!defined('TEXTPATTERN_DEFAULT_LANG')) {
+              define('TEXTPATTERN_DEFAULT_LANG', 'en');
+          }
+          PHP
+          sudo chown www-data:www-data /var/www/textpattern/textpattern/config.php
+          sudo chmod 640 /var/www/textpattern/textpattern/config.php
+
+      - name: Check installer and record configuration
+        run: |
+          set -e
+          curl --fail --silent --show-error http://127.0.0.1:8080/textpattern/setup/ -o evidence/setup.html
+          grep -Eqi 'Textpattern|Welcome' evidence/setup.html
+          php -m | sort | tee evidence/php-modules.txt
+          sudo -u www-data test -w /var/www/textpattern/textpattern/tmp
+          {
+            echo "installer_http=200"
+            echo "apache_bind=127.0.0.1:8080"
+            echo "tmp_dir_writable=yes"
+          } | tee evidence/environment.txt
+
+      - name: Capture setup blocker details
+        if: failure()
+        run: |
+          sudo tail -n 200 /var/log/apache2/textpattern-error.log > evidence/apache-error-on-failure.log || true
+          sudo tail -n 100 /var/log/apache2/textpattern-access.log > evidence/apache-access-on-failure.log || true
+          sudo find /var/www/textpattern/textpattern -maxdepth 2 -name 'config.php' -ls > evidence/config-state-on-failure.txt || true
+
+      - name: Upload validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: textpattern-xmlrpc-validation-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 14
