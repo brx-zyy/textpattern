@@ -80,26 +80,15 @@ jobs:
           sudo systemctl restart apache2
           curl --fail --silent --show-error http://127.0.0.1:8080/ >/dev/null
 
-      - name: Wait for MariaDB and write isolated config
+      - name: Wait for MariaDB
         run: |
           for i in $(seq 1 60); do
             mysqladmin ping -h127.0.0.1 -utxp -ptxp-test-password --silent && break
             sleep 2
           done
           mysqladmin ping -h127.0.0.1 -utxp -ptxp-test-password
-          sudo tee /var/www/textpattern/textpattern/config.php >/dev/null <<'PHP'
-          <?php
-          $txpcfg['db'] = 'textpattern';
-          $txpcfg['user'] = 'txp';
-          $txpcfg['pass'] = 'txp-test-password';
-          $txpcfg['host'] = '127.0.0.1';
-          $txpcfg['table_prefix'] = 'txp_';
-          $txpcfg['txpath'] = '/var/www/textpattern/textpattern';
-          $txpcfg['dbcharset'] = 'utf8mb4';
-          if (!defined('TEXTPATTERN_DEFAULT_LANG')) define('TEXTPATTERN_DEFAULT_LANG', 'en');
-          PHP
-          sudo chown www-data:www-data /var/www/textpattern/textpattern/config.php
-          sudo chmod 640 /var/www/textpattern/textpattern/config.php
+          sudo -u www-data test -d /var/www/textpattern/textpattern/tmp
+          sudo -u www-data test -w /var/www/textpattern/textpattern/tmp
 
       - name: Install through the Textpattern setup wizard
         run: |
