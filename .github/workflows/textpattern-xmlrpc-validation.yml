@@ -111,15 +111,15 @@ jobs:
           config_page = step({"step":"step_printConfig","duser":"txp","dpass":"txp-test-password",
                               "dhost":"127.0.0.1","ddb":"textpattern","dprefix":"txp_","dmake":"1"})
           Path("evidence/installer-config-step.html").write_text(config_page)
-          match = re.search(r'<textarea[^>]*name=["\\']config["\\'][^>]*>(.*?)</textarea>', config_page, re.I | re.S)
+          match = re.search(r'<textarea[^>]*name="config"[^>]*>(.*?)</textarea>', config_page, re.I | re.S)
           if not match:
               sys.exit("Setup did not render its config.php textarea")
           generated = html.unescape(match.group(1))
           if "$txpcfg['db'] = 'textpattern';" not in generated:
               sys.exit("Generated config has the wrong database")
-          config_path.write_text(generated)
-          subprocess.run(["sudo","chown","www-data:www-data",str(config_path)], check=True)
-          subprocess.run(["sudo","chmod","640",str(config_path)], check=True)
+          temporary_config = Path("/tmp/txp-generated-config.php")
+          temporary_config.write_text(generated)
+          subprocess.run(["sudo","install","-o","www-data","-g","www-data","-m","640",str(temporary_config),str(config_path)], check=True)
           login_page = step({"step":"step_getTxpLogin"})
           Path("evidence/installer-login-step.html").write_text(login_page)
           if "setup_user_login" not in login_page:
